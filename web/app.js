@@ -39,8 +39,8 @@ function renderStatus() {
   el('scan-note').textContent = state.message || '等待开始';
   const readyForReview = state.status === 'completed' && count > 0;
   const noPending = readyForReview && !state.can_refresh;
-  el('start-label').textContent = state.can_resume ? '继续扫描' : noPending ? '暂无待办可复扫'
-    : state.can_refresh || (busy(state.status) && state.mode === 'pending') ? '只复扫待办' : '开始扫描';
+  el('start-label').textContent = state.can_resume ? '继续扫描' : noPending ? '暂无英灵需要复扫'
+    : state.can_refresh || (busy(state.status) && state.mode === 'pending') ? '复扫待办与手动完成' : '开始扫描';
   el('start').disabled = requestPending || busy(state.status) || noPending;
   el('restart').hidden = !state.can_resume && !readyForReview;
   el('restart').disabled = requestPending;
@@ -90,8 +90,10 @@ function heroButtons() {
   for (const { record, index, count } of records) {
     const name = record['英灵'] || '姓名待核对';
     const review = (record['复核提示'] || []).length > 0;
-    if (!matchesName(name) || (el('pending').checked && !count && !review)) continue;
-    const button = listButton(name, `${count} 项${review ? ' · 待核对' : ''}`, index === selected);
+    const manualReview = record['待复扫手动完成'];
+    if (!matchesName(name) || (el('pending').checked && !count && !review && !manualReview)) continue;
+    const status = manualReview ? ' · 待复扫' : review ? ' · 待核对' : '';
+    const button = listButton(name, `${count} 项${status}`, index === selected);
     button.dataset.index = index;
     buttons.push(button);
   }
@@ -133,13 +135,25 @@ function taskRow(task, completed = false) {
   const content = node('div');
   content.append(node('h4', task['任务'] || '任务名待核对'), node('p', task['任务条件'] || '条件待核对'));
   const actions = node('div', undefined, 'task-actions');
-  if (task['进度']) actions.append(node('span', task['进度'], 'task-progress'));
-  if (task.task_id) {
-    const button = node('button', completed ? '取消完成' : '标记完成', 'task-toggle');
+  if (task['进度']) {
+    const progress = node('span', task['进度'], 'task-progress');
+    if (task['扫描进度']) progress.title = `上次扫描 ${task['扫描进度']}`;
+    actions.append(progress);
+  }
+  function addAction(label, operation) {
+    const button = node('button', label, 'task-toggle');
     button.type = 'button';
     button.disabled = requestPending;
-    button.addEventListener('click', () => changeTask(task, !completed));
+    button.addEventListener('click', () => changeTask(task, operation));
     actions.append(button);
+  }
+  if (task.task_id) {
+    if (!completed) {
+      if (task.manual_kind === 'count') addAction('记 1 次', 'increment');
+      else addAction('标记完成', 'complete');
+    }
+    if (task.manual_counted) addAction('撤销 1 次', 'undo');
+    else if (completed) addAction('取消完成', 'undo');
   }
   row.append(content, actions);
   return row;
@@ -227,7 +241,9 @@ function renderDetails() {
     detail.replaceChildren(empty);
     return;
   }
-  const fragments = [node('h2', record['英灵']), node('p', `${countTasks(record)} 项待完成`, 'subtitle')];
+  const pending = countTasks(record);
+  const review = record['待复扫手动完成'] ? ' · 手动完成待复扫' : '';
+  const fragments = [node('h2', record['英灵']), node('p', `${pending} 项待完成${review}`, 'subtitle')];
   const notes = record['复核提示'] || [];
   if (notes.length) fragments.push(node('p', notes.join('\n'), 'warning'));
   categories.forEach(category => {
@@ -302,6 +318,7 @@ async function action(path, payload) {
 function showTaskFeedback(message, task = null) {
   undoTask = task;
   el('undo-task').hidden = !task;
+  if (task) el('undo-task').textContent = task.manual_counted ? '撤销 1 次' : '取消完成';
   el('task-feedback').hidden = false;
   el('task-feedback-text').textContent = message;
 }
@@ -312,12 +329,28 @@ function hideTaskFeedback() {
   el('task-feedback-text').textContent = '';
 }
 
-async function changeTask(task, done) {
+function findTask(key) {
+  for (const record of state.records) {
+    for (const groups of [record['未完成任务'], record['手动完成任务']]) {
+      const task = Object.values(groups || {}).flat().find(row => row.task_id === key);
+      if (task) return task;
+    }
+  }
+}
+
+async function changeTask(task, operation) {
   const scanId = state.scan_id;
-  const { ok, message } = await action(done ? 'tasks/complete' : 'tasks/undo', { scan_id: scanId, task_id: task.task_id });
+  const { ok, message } = await action(`tasks/${operation}`,
+    { scan_id: scanId, task_id: task.task_id, progress: task['进度'] });
   if (ok) {
     const title = task['任务'] || '该任务';
-    showTaskFeedback(`${title} · ${done ? '已标记完成' : '已取消完成'}`, done && scanId === state.scan_id ? task : null);
+    const updated = scanId === state.scan_id ? findTask(task.task_id) : null;
+    if (operation === 'undo') {
+      showTaskFeedback(`${title} · ${task.manual_counted ? '已撤销 1 次' : '已取消完成'}`);
+    } else {
+      const feedback = operation === 'increment' ? `已记 1 次（${updated?.['进度'] || '进度已更新'}）` : '已标记完成';
+      showTaskFeedback(`${title} · ${feedback}`, updated);
+    }
   } else if (message) {
     showTaskFeedback(message);
   }
@@ -333,7 +366,7 @@ el('start').addEventListener('click', () => action(state.can_resume ? 'resume' :
 el('restart').addEventListener('click', () => action('start'));
 el('stop').addEventListener('click', () => action('stop'));
 el('undo-task').addEventListener('click', () => {
-  if (undoTask) changeTask(undoTask, false);
+  if (undoTask) changeTask(undoTask, 'undo');
 });
 el('dismiss-task-feedback').addEventListener('click', hideTaskFeedback);
 el('search').addEventListener('input', event => {

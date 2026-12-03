@@ -14,9 +14,11 @@ from pathlib import Path
 from urllib.parse import urlsplit
 
 from .adb import connect_mumu, default_adb
-from .palace import PROGRESS
 from .roster import scan_roster
-from .task_state import has_pending_tasks, record_tasks, render_records
+from .task_state import (
+    TASK_CATEGORIES, is_count_task, latest_progress, normalized, progress_numbers,
+    record_tasks, render_records, requires_refresh, verified_categories,
+)
 
 PROJECT = Path(__file__).resolve().parents[1]
 ASSETS = PROJECT / "web"
@@ -31,17 +33,13 @@ def blank_state():
             "manual_marks": {}}
 
 
-def merge_refreshed_record(previous, fresh):
+def merge_refreshed_record(previous, fresh, verified):
     # A missed OCR row must never clear a previously observed outstanding task.
     warnings = fresh.setdefault("复核提示", [])
     groups, goals = fresh["未完成任务"], fresh["页底目标"]
-    for category in ("战斗", "成长", "游历"):
-        goal = PROGRESS.fullmatch(goals.get(category) or "")
-        if goal and category in groups:
-            done, total = map(int, goal.groups())
-            tasks = groups[category]
-            if total - done == len(tasks) and all(row.get("任务") and row.get("任务条件") for row in tasks):
-                continue
+    for category in TASK_CATEGORIES:
+        if category in verified:
+            continue
         if category in previous.get("未完成任务", {}):
             groups[category] = previous["未完成任务"][category]
             goals[category] = previous.get("页底目标", {}).get(category)
@@ -84,27 +82,45 @@ class ScanService:
         render_records(result["records"], result.pop("manual_marks"))
         return result
 
-    def change_manual_completion(self, scan_id, key, done):
+    def change_manual_task(self, scan_id, key, operation, expected_progress=None):
         with self.lock:
             if scan_id != self.state["scan_id"]:
                 return False
             marks = dict(self.state["manual_marks"])
-            if done and key not in marks:
-                for record in self.state["records"]:
-                    match = next(((category, task) for category, task, candidate in record_tasks(record)
-                                  if candidate == key), None)
-                    if match:
-                        category, task = match
-                        marks[key] = {"英灵": record["英灵"], "分类": category, "任务": task}
-                        break
+            mark = marks.get(key)
+            match = next(((record["英灵"], category, task) for record in self.state["records"]
+                          for category, task, candidate in record_tasks(record) if candidate == key), None)
+            if operation == "undo":
+                if mark is None:
+                    return False
+                if "次数" in mark:
+                    task = match[2] if match else mark["任务"]
+                    scanned = progress_numbers(task.get("进度"))
+                    effective = latest_progress(task, mark)
+                    if not scanned or not effective or progress_numbers(expected_progress) != effective:
+                        return False
+                    if effective[0] - 1 > scanned[0]:
+                        marks[key] = dict(mark, 次数=effective[0] - 1)
+                    else:
+                        del marks[key]
                 else:
+                    del marks[key]
+            elif match:
+                hero, category, task = match
+                counted = is_count_task(task)
+                if (operation == "increment") != counted:
                     return False
-            elif not done:
-                if key not in marks:
-                    return False
-                del marks[key]
+                entry = {"英灵": hero, "分类": category, "任务": task}
+                if counted:
+                    effective = latest_progress(task, mark)
+                    if progress_numbers(expected_progress) != effective or effective[0] >= effective[1]:
+                        return False
+                    entry["次数"] = effective[0] + 1
+                elif mark is not None:
+                    return True
+                marks[key] = entry
             else:
-                return True
+                return False
 
             previous = self.state
             self.state = dict(previous, manual_marks=marks, records_version=previous["records_version"] + 1)
@@ -117,7 +133,7 @@ class ScanService:
 
     def should_refresh(self, index):
         with self.lock:
-            return has_pending_tasks(self.state["records"][index], self.state["manual_marks"])
+            return requires_refresh(self.state["records"][index])
 
     def can_resume(self):
         if self.state["status"] not in {"error", "stopped"}:
@@ -129,9 +145,7 @@ class ScanService:
         return bool(count) and (size is None or count < size) and (self.limit is None or count < self.limit)
 
     def can_refresh(self):
-        return self.state["status"] == "completed" and any(
-            has_pending_tasks(record, self.state["manual_marks"]) for record in self.state["records"]
-        )
+        return self.state["status"] == "completed" and any(map(requires_refresh, self.state["records"]))
 
     def save(self):
         self.data_dir.mkdir(parents=True, exist_ok=True)
@@ -180,12 +194,12 @@ class ScanService:
             if not self.can_refresh():
                 return False
             state = copy.deepcopy(self.state)
-            remaining = [index for index, record in enumerate(state["records"])
-                         if has_pending_tasks(record, state["manual_marks"])]
+            remaining = [index for index, record in enumerate(state["records"]) if requires_refresh(record)]
+            skipped = len(state["records"]) - len(remaining)
             scan_id = datetime.now().strftime("%Y%m%d-%H%M%S") + "-" + uuid.uuid4().hex[:6]
             state.update(status="running", current=None, mode="pending", scan_id=scan_id,
                          refresh_total=len(remaining), refresh_remaining=remaining, records_version=0,
-                         message=f"准备复扫 {len(remaining)} 名有待办的英灵。")
+                         message=f"准备复扫 {len(remaining)} 名英灵，跳过 {skipped} 名游戏已确认全完成的英灵。")
             self.launch(state, refresh_targets=self.pending_targets(state))
             return True
 
@@ -193,7 +207,7 @@ class ScanService:
     def pending_targets(state):
         state["warnings"] = [note for note in state["warnings"] if not note.startswith(REFRESH_WARNING)]
         state["refresh_remaining"] = [index for index in state["refresh_remaining"]
-                                      if has_pending_tasks(state["records"][index], state["manual_marks"])]
+                                      if requires_refresh(state["records"][index])]
         return tuple((index, state["records"][index]["英灵"]) for index in state["refresh_remaining"])
 
     def stop(self):
@@ -214,11 +228,19 @@ class ScanService:
                 fields.pop("message", None)
             self.state.update(fields)
             if record is not None:
+                verified = verified_categories(record)
                 if replace_index is None:
                     self.state["records"].append(record)
                 else:
-                    self.state["records"][replace_index] = merge_refreshed_record(self.state["records"][replace_index], record)
+                    record = merge_refreshed_record(self.state["records"][replace_index], record, verified)
+                    self.state["records"][replace_index] = record
                     self.state["refresh_remaining"].remove(replace_index)
+                if verified and self.state["manual_marks"]:
+                    name = normalized(record["英灵"])
+                    self.state["manual_marks"] = {
+                        key: mark for key, mark in self.state["manual_marks"].items()
+                        if mark["分类"] not in verified or normalized(mark["英灵"]) != name
+                    }
                 self.state["records_version"] += 1
             if skip_index is not None:
                 self.state["refresh_remaining"].remove(skip_index)
@@ -235,7 +257,7 @@ class ScanService:
     def run(self, completed=(), refresh_targets=None):
         try:
             if refresh_targets == ():
-                self.finish("completed", "这轮剩余英灵已标记完成。")
+                self.finish("completed", "这轮剩余英灵已由游戏确认全完成。")
                 return
             adb, device = connect_mumu(self.adb, self.instance)
             self.checkpoint()
@@ -314,15 +336,17 @@ def handler(service):
                 return
             path = urlsplit(self.path).path
             try:
-                if path in {"/api/tasks/complete", "/api/tasks/undo"}:
+                if path in {"/api/tasks/complete", "/api/tasks/increment", "/api/tasks/undo"}:
                     length = int(self.headers.get("Content-Length", "0"))
                     if not 0 < length <= 1024:
                         raise ValueError
                     request = json.loads(self.rfile.read(length))
                     scan_id, key = request["scan_id"], request["task_id"]
-                    if not isinstance(scan_id, str) or not isinstance(key, str):
+                    progress = request.get("progress")
+                    if (not isinstance(scan_id, str) or not isinstance(key, str) or
+                            (progress is not None and not isinstance(progress, str))):
                         raise ValueError
-                    success = service.change_manual_completion(scan_id, key, path.endswith("/complete"))
+                    success = service.change_manual_task(scan_id, key, path.rsplit("/", 1)[1], progress)
                     response = service.snapshot()
                     if success:
                         self.send_json(200, response)
