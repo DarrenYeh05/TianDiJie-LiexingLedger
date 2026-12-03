@@ -1,0 +1,11 @@
+.venv/
+__pycache__/
+data/
+
+# Local configuration, captures, and exports
+.env
+.env.*
+captures/
+exports/
+liexing-*.json
+*.log

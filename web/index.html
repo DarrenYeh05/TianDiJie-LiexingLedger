@@ -1,0 +1,70 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="theme-color" content="#101e29">
+  <title>列星任务簿</title>
+  <link rel="stylesheet" href="/styles.css">
+  <script type="module" src="/app.js"></script>
+</head>
+<body>
+  <header class="hero">
+    <div class="masthead">
+      <span class="app-label"><span class="seal" aria-hidden="true">星</span> 天地劫 · 宫宿</span>
+      <span class="connection"><span id="status-dot" class="status-dot"></span><span id="status-label">连接中</span></span>
+    </div>
+    <div class="hero-body">
+      <div>
+        <h1>列星任务簿</h1>
+        <p>打开 MuMu 中的列星星图，一键记录英灵的待完成任务。</p>
+      </div>
+      <div class="hero-actions">
+        <button class="primary" id="start" disabled><span id="start-label">开始扫描</span> <span aria-hidden="true">↗</span></button>
+        <button class="secondary" id="restart" hidden>全量扫描</button>
+        <button class="secondary" id="stop" hidden>停止</button>
+      </div>
+    </div>
+    <div class="sky" aria-hidden="true"><span></span><span></span><span></span></div>
+  </header>
+
+  <main class="dashboard">
+    <section class="scan-strip" aria-label="扫描进度">
+      <div class="stat"><strong id="hero-count">0</strong><span>已扫描英灵</span></div>
+      <div class="stat"><strong id="task-count">0</strong><span>待完成任务</span></div>
+      <div class="scan-state" aria-live="polite">
+        <p id="scan-note">正在读取扫描状态</p>
+        <progress id="scan-progress" max="1" value="0" hidden></progress>
+      </div>
+      <a id="export" class="text-link" href="/api/export" hidden>导出 JSON <span aria-hidden="true">↓</span></a>
+    </section>
+
+    <p id="warnings" class="warning" hidden></p>
+    <nav class="view-modes" aria-label="结果视图">
+      <button type="button" id="view-heroes" aria-pressed="true">按英灵</button>
+      <button type="button" id="view-groups" aria-pressed="false">按任务分类</button>
+    </nav>
+    <div class="ledger">
+      <aside class="roster" aria-labelledby="list-title">
+        <div class="roster-header">
+          <div class="roster-title">
+            <h2 id="list-title">英灵一览</h2>
+            <button type="button" class="sort" id="sort" aria-pressed="false">按待办数排序</button>
+          </div>
+          <label class="search-label" for="search">搜索英灵</label>
+          <input id="search" type="search" placeholder="输入姓名" autocomplete="off">
+          <label class="check" id="pending-label"><input id="pending" type="checkbox"> 只看有待办或需复核</label>
+        </div>
+        <div id="hero-list" class="hero-list"></div>
+        <p id="list-empty" class="list-empty">扫描结果会逐名出现在这里。</p>
+      </aside>
+      <section id="details" class="details" aria-label="英灵任务"></section>
+    </div>
+  </main>
+  <div id="task-feedback" class="task-feedback" hidden>
+    <span id="task-feedback-text" role="status"></span>
+    <button type="button" id="undo-task" hidden>取消完成</button>
+    <button type="button" id="dismiss-task-feedback" aria-label="关闭提示">×</button>
+  </div>
+</body>
+</html>
